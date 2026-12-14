@@ -14,7 +14,7 @@ const client = new Client({ intents: [] });
 
 // Diagnóstico detalhado da conexão com o Discord Gateway.
 client.on(Events.Error, error => console.error('Erro do cliente Discord:', error));
-client.on(Events.Debug, message => console.log(`[Discord debug] ${message}`));
+// Eventos de debug desativados para não registrar dados sensíveis do Gateway.
 client.on('shardError', (error, shardId) => console.error(`Erro no Gateway (shard ${shardId}):`, error));
 client.on('shardDisconnect', (closeEvent, shardId) => console.error(`Gateway desconectado (shard ${shardId}):`, closeEvent.code, closeEvent.reason));
 client.on('shardReconnecting', shardId => console.log(`Reconectando ao Gateway (shard ${shardId})...`));
@@ -315,6 +315,58 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
+async function testGatewayWebSocket() {
+  const WebSocket = require('ws');
+  const url = 'wss://gateway.discord.gg/?v=10&encoding=json';
+  console.log('Testando handshake WebSocket com o Discord Gateway...');
+  return new Promise(resolve => {
+    let settled = false;
+    let socket;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (socket && socket.readyState !== WebSocket.CLOSED) socket.close();
+      resolve(result);
+    };
+    const timeout = setTimeout(() => {
+      console.error('Teste WebSocket: tempo limite de 12 segundos excedido.');
+      finish(false);
+    }, 12000);
+    try {
+      socket = new WebSocket(url, { handshakeTimeout: 10000 });
+      socket.on('open', () => console.log('Teste WebSocket: handshake TLS/WebSocket concluído.'));
+      socket.on('message', data => {
+        try {
+          const packet = JSON.parse(data.toString());
+          if (packet.op === 10) {
+            console.log('Teste WebSocket: Discord enviou HELLO; conexão de rede com o Gateway confirmada.');
+            clearTimeout(timeout);
+            finish(true);
+          }
+        } catch (error) {
+          console.error('Teste WebSocket: resposta inválida do Gateway:', error.message);
+        }
+      });
+      socket.on('error', error => {
+        console.error('Teste WebSocket: falha de conexão:', error.code || error.message);
+        clearTimeout(timeout);
+        finish(false);
+      });
+      socket.on('close', (code, reason) => {
+        if (!settled) {
+          console.error('Teste WebSocket: conexão fechada antes do HELLO:', code, reason.toString());
+          clearTimeout(timeout);
+          finish(false);
+        }
+      });
+    } catch (error) {
+      console.error('Teste WebSocket: não foi possível iniciar:', error.message);
+      clearTimeout(timeout);
+      finish(false);
+    }
+  });
+}
+
 async function start() {
   for (const key of ['DISCORD_TOKEN', 'CLIENT_ID', 'DATABASE_URL']) {
     if (!process.env[key]) throw new Error(`Variável obrigatória ausente: ${key}`);
@@ -348,6 +400,8 @@ async function start() {
   } catch (error) {
     console.error('Falha no teste HTTPS/API do Discord:', error.name, error.code || error.message);
   }
+
+  await testGatewayWebSocket();
 
   console.log('Iniciando conexão persistente com o Discord Gateway...');
   client.login(process.env.DISCORD_TOKEN)
