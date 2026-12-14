@@ -178,11 +178,20 @@ async function start() {
   console.log('Inicializando banco de dados...');
   await initDatabase();
   console.log('Banco de dados inicializado com sucesso.');
-  console.log('Registrando comandos no Discord...');
-  await registerCommands();
-  console.log('Comandos registrados. Conectando ao Discord Gateway...');
+  console.log('Conectando ao Discord Gateway...');
   await client.login(process.env.DISCORD_TOKEN);
-  console.log('Login no Discord solicitado com sucesso.');
+  console.log('Coroa conectado ao Discord Gateway.');
+
+  console.log('Registrando comandos no Discord...');
+  try {
+    await Promise.race([
+      registerCommands(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Tempo limite ao registrar comandos no Discord (20s).')), 20000))
+    ]);
+    console.log('Registro de comandos concluído.');
+  } catch (error) {
+    console.error('Falha ao registrar comandos (o bot continuará online):', error);
+  }
 }
 
 start().catch(error => {
