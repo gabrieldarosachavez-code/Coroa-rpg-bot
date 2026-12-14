@@ -10,6 +10,14 @@ const { commands } = require('./commands');
 const { pool, initDatabase, getPlayer } = require('./db');
 
 const client = new Client({ intents: [] });
+
+// Diagnóstico detalhado da conexão com o Discord Gateway.
+client.on(Events.Error, error => console.error('Erro do cliente Discord:', error));
+client.on('shardError', (error, shardId) => console.error(`Erro no Gateway (shard ${shardId}):`, error));
+client.on('shardDisconnect', (closeEvent, shardId) => console.error(`Gateway desconectado (shard ${shardId}):`, closeEvent.code, closeEvent.reason));
+client.on('shardReconnecting', shardId => console.log(`Reconectando ao Gateway (shard ${shardId})...`));
+client.on('shardReady', shardId => console.log(`Gateway pronto (shard ${shardId}).`));
+client.on('shardResume', (replayed, shardId) => console.log(`Gateway retomado (shard ${shardId}); eventos recuperados: ${replayed}.`));
 const cooldownMs = 60 * 60 * 1000;
 const sessionLifetimeMinutes = 10;
 
@@ -179,8 +187,16 @@ async function start() {
   await initDatabase();
   console.log('Banco de dados inicializado com sucesso.');
   console.log('Conectando ao Discord Gateway...');
-  await client.login(process.env.DISCORD_TOKEN);
-  console.log('Coroa conectado ao Discord Gateway.');
+  try {
+    await Promise.race([
+      client.login(process.env.DISCORD_TOKEN),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`Tempo limite ao conectar ao Discord Gateway. Estado atual: ${client.ws.status}`)), 45000))
+    ]);
+    console.log('Login do Coroa enviado ao Discord Gateway.');
+  } catch (error) {
+    console.error('Falha na conexão com o Discord Gateway:', error);
+    throw error;
+  }
 
   console.log('Registrando comandos no Discord...');
   try {
