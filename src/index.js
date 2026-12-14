@@ -175,9 +175,14 @@ async function start() {
   }
   const port = Number(process.env.PORT || 3000);
   healthServer.listen(port, '0.0.0.0', () => console.log(`Health server ativo na porta ${port}.`));
+  console.log('Inicializando banco de dados...');
   await initDatabase();
+  console.log('Banco de dados inicializado com sucesso.');
+  console.log('Registrando comandos no Discord...');
   await registerCommands();
+  console.log('Comandos registrados. Conectando ao Discord Gateway...');
   await client.login(process.env.DISCORD_TOKEN);
+  console.log('Login no Discord solicitado com sucesso.');
 }
 
 start().catch(error => {
