@@ -1,25 +1,17 @@
 services:
-  - type: worker
+  - type: web
     name: coroa-rpg-bot
     runtime: node
-    plan: 0.5c-512mb
+    plan: free
     region: ohio
     buildCommand: npm install
     startCommand: npm start
     autoDeployTrigger: commit
+    healthCheckPath: /health
     envVars:
       - key: DISCORD_TOKEN
         sync: false
       - key: CLIENT_ID
         sync: false
       - key: DATABASE_URL
-        fromDatabase:
-          name: coroa-database
-          property: connectionString
-
-databases:
-  - name: coroa-database
-    plan: 0.1c-256mb
-    databaseName: coroa
-    user: coroa
-    region: ohio
+        sync: false
