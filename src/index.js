@@ -50,8 +50,14 @@ async function registerCommands() {
   console.log('Comandos do Coroa registrados.');
 }
 
-client.once(Events.ClientReady, readyClient => {
+client.once(Events.ClientReady, async readyClient => {
   console.log(`Coroa conectado como ${readyClient.user.tag}`);
+  try {
+    await registerCommands();
+    console.log('Registro de comandos concluído.');
+  } catch (error) {
+    console.error('Falha ao registrar comandos no Discord:', error);
+  }
 });
 
 client.on(Events.InteractionCreate, async interaction => {
@@ -376,31 +382,6 @@ async function start() {
   console.log('Inicializando banco de dados...');
   await initDatabase();
   console.log('Banco de dados inicializado com sucesso.');
-  console.log('Diagnosticando acesso ao Discord...');
-  try {
-    const addresses = await lookup('gateway.discord.gg', { all: true });
-    console.log('DNS do Gateway resolvido:', addresses.map(item => item.address).join(', '));
-  } catch (error) {
-    console.error('Falha no DNS do Gateway:', error.code || error.message);
-  }
-
-  try {
-    const response = await fetch('https://discord.com/api/v10/gateway/bot', {
-      headers: { Authorization: `Bot ${process.env.DISCORD_TOKEN}` },
-      signal: AbortSignal.timeout(12000)
-    });
-    console.log(`Teste HTTPS/API Discord: HTTP ${response.status}`);
-    if (response.ok) {
-      const gatewayInfo = await response.json();
-      console.log('API do Discord autenticou o bot; endpoint Gateway:', gatewayInfo.url);
-      console.log('Sessões de identificação restantes:', gatewayInfo.session_start_limit?.remaining ?? 'não informado');
-    } else {
-      console.error('Discord recusou a autenticação/API do bot:', await response.text());
-    }
-  } catch (error) {
-    console.error('Falha no teste HTTPS/API do Discord:', error.name, error.code || error.message);
-  }
-
   await testGatewayWebSocket();
 
   console.log('Iniciando conexão persistente com o Discord Gateway...');
@@ -408,13 +389,6 @@ async function start() {
     .then(() => console.log('Autenticação inicial do Gateway aceita; aguardando ClientReady.'))
     .catch(error => console.error('Falha no login do Discord; o processo permanecerá ativo para diagnóstico:', error));
 
-  console.log('Registrando comandos no Discord independentemente do Gateway...');
-  try {
-    await registerCommands();
-    console.log('Registro de comandos concluído.');
-  } catch (error) {
-    console.error('Falha ao registrar comandos no Discord:', error);
-  }
 }
 
 start().catch(error => {
