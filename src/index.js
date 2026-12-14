@@ -7,7 +7,7 @@ const {
   Events, REST, Routes
 } = require('discord.js');
 const { commands } = require('./commands');
-const { pool, initDatabase, getPlayer } = require('./db');
+const { pool, initDatabase, getPlayer, shopItems } = require('./db');
 
 const client = new Client({ intents: [] });
 
@@ -60,7 +60,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if (interaction.commandName === 'ajuda') {
         return interaction.reply({
           embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle('👑 Coroa — Guia do aventureiro')
-            .setDescription('**/perfil** — veja seu personagem.\n**/saldo** — consulte suas moedas.\n**/trabalhar profissão** — participe de um minigame e receba moedas.\n\nMais profissões, lojas e equipamentos chegarão nas próximas etapas.')],
+            .setDescription('**/perfil** — veja seu personagem.\n**/saldo** — consulte suas moedas.\n**/trabalhar profissão** — participe de um minigame e receba moedas.\n**/loja** — veja os itens à venda.\n**/comprar item** — compre equipamentos e suprimentos.\n**/inventario** — confira seus pertences.\n**/equipar item** — equipe arma ou armadura.\n**/reparar slot** — conserte o equipamento usado.')],
           ephemeral: true
         });
       }
@@ -79,6 +79,142 @@ client.on(Events.InteractionCreate, async interaction => {
 
       if (interaction.commandName === 'saldo') {
         return interaction.reply({ content: `🪙 Você possui **${player.balance} moedas**.`, ephemeral: true });
+      }
+
+
+      if (interaction.commandName === 'loja') {
+        const embed = new EmbedBuilder().setColor(0xC99A35).setTitle('🏪 Mercado do Reino')
+          .setDescription(shopItems.map(item => {
+            const stats = item.slot === 'arma' ? `⚔️ Ataque +${item.attack_bonus} • Durabilidade ${item.max_durability}`
+              : item.slot === 'armadura' ? `🛡️ Defesa +${item.defense_bonus} • Durabilidade ${item.max_durability}`
+              : item.category === 'consumivel' ? '🧪 Consumível' : '🧰 Ferramenta';
+            return `**${item.name}** — ${item.price} moedas\n${item.description}\n<${stats}>`;
+          }).join('\n\n'))
+          .setFooter({ text: 'Use /comprar para adquirir um item.' });
+        return interaction.reply({ embeds: [embed], ephemeral: true });
+      }
+
+      if (interaction.commandName === 'inventario') {
+        const result = await pool.query(`
+          SELECT i.name, i.category, i.slot, inv.quantity, inv.durability, i.max_durability,
+                 CASE WHEN e.item_id IS NULL THEN false ELSE true END AS equipped,
+                 i.attack_bonus, i.defense_bonus
+          FROM inventory inv
+          JOIN items i ON i.id = inv.item_id
+          LEFT JOIN equipment e ON e.user_id = inv.user_id AND e.item_id = inv.item_id
+          WHERE inv.user_id = $1
+          ORDER BY i.category, i.name
+        `, [interaction.user.id]);
+        if (!result.rowCount) {
+          return interaction.reply({ content: '🎒 Seu inventário está vazio. Visite /loja para comprar seus primeiros itens.', ephemeral: true });
+        }
+        const lines = result.rows.map(item => {
+          const condition = item.max_durability ? ` • Durabilidade: ${item.durability}/${item.max_durability}` : '';
+          const status = item.equipped ? ' • **EQUIPADO**' : '';
+          const stats = item.slot === 'arma' ? ` • Ataque +${item.attack_bonus}`
+            : item.slot === 'armadura' ? ` • Defesa +${item.defense_bonus}` : '';
+          return `• **${item.name}** x${item.quantity}${condition}${stats}${status}`;
+        });
+        return interaction.reply({ embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle('🎒 Inventário').setDescription(lines.join('\n'))], ephemeral: true });
+      }
+
+      if (interaction.commandName === 'comprar') {
+        const itemId = interaction.options.getString('item');
+        const item = shopItems.find(entry => entry.id === itemId);
+        if (!item) return interaction.reply({ content: 'Esse item não está disponível na loja.', ephemeral: true });
+        const connection = await pool.connect();
+        let outcome;
+        try {
+          await connection.query('BEGIN');
+          const wallet = await connection.query('SELECT balance FROM players WHERE user_id = $1 FOR UPDATE', [interaction.user.id]);
+          if (!wallet.rowCount || Number(wallet.rows[0].balance) < item.price) {
+            await connection.query('ROLLBACK');
+            return interaction.reply({ content: `Você precisa de **${item.price} moedas** para comprar ${item.name}.`, ephemeral: true });
+          }
+          const existing = await connection.query('SELECT quantity FROM inventory WHERE user_id = $1 AND item_id = $2 FOR UPDATE', [interaction.user.id, itemId]);
+          if (item.slot && existing.rowCount) {
+            await connection.query('ROLLBACK');
+            return interaction.reply({ content: `Você já possui **${item.name}**. Equipe ou repare o seu antes de comprar outro.`, ephemeral: true });
+          }
+          await connection.query('UPDATE players SET balance = balance - $1 WHERE user_id = $2', [item.price, interaction.user.id]);
+          await connection.query(`
+            INSERT INTO inventory (user_id, item_id, quantity, durability)
+            VALUES ($1, $2, 1, $3)
+            ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = inventory.quantity + 1
+          `, [interaction.user.id, itemId, item.max_durability]);
+          const updated = await connection.query('SELECT balance FROM players WHERE user_id = $1', [interaction.user.id]);
+          await connection.query('COMMIT');
+          outcome = { balance: updated.rows[0].balance };
+        } catch (error) {
+          await connection.query('ROLLBACK').catch(() => {});
+          throw error;
+        } finally {
+          connection.release();
+        }
+        return interaction.reply({ content: `🛍️ Você comprou **${item.name}** por ${item.price} moedas. Saldo restante: **${outcome.balance} moedas**.\nConfira com /inventario.`, ephemeral: true });
+      }
+
+      if (interaction.commandName === 'equipar') {
+        const itemId = interaction.options.getString('item');
+        const result = await pool.query(`
+          SELECT i.name, i.slot, inv.durability
+          FROM inventory inv JOIN items i ON i.id = inv.item_id
+          WHERE inv.user_id = $1 AND inv.item_id = $2
+        `, [interaction.user.id, itemId]);
+        if (!result.rowCount) return interaction.reply({ content: 'Você não possui esse item. Confira /loja e /inventario.', ephemeral: true });
+        const item = result.rows[0];
+        if (!item.slot) return interaction.reply({ content: 'Esse item não pode ser equipado.', ephemeral: true });
+        if (item.durability !== null && Number(item.durability) <= 0) {
+          return interaction.reply({ content: 'Esse equipamento está quebrado. Use /reparar antes de equipá-lo.', ephemeral: true });
+        }
+        await pool.query(`
+          INSERT INTO equipment (user_id, slot, item_id) VALUES ($1, $2, $3)
+          ON CONFLICT (user_id, slot) DO UPDATE SET item_id = EXCLUDED.item_id
+        `, [interaction.user.id, item.slot, itemId]);
+        return interaction.reply({ content: `✅ **${item.name}** equipado no espaço de ${item.slot}.\nUse /inventario para conferir seus equipamentos.`, ephemeral: true });
+      }
+
+      if (interaction.commandName === 'reparar') {
+        const slot = interaction.options.getString('slot');
+        const connection = await pool.connect();
+        let repair;
+        try {
+          await connection.query('BEGIN');
+          const equipped = await connection.query(`
+            SELECT i.id, i.name, i.max_durability, i.repair_cost_per_point, inv.durability
+            FROM equipment e
+            JOIN items i ON i.id = e.item_id
+            JOIN inventory inv ON inv.user_id = e.user_id AND inv.item_id = e.item_id
+            WHERE e.user_id = $1 AND e.slot = $2
+            FOR UPDATE OF inv
+          `, [interaction.user.id, slot]);
+          if (!equipped.rowCount) {
+            await connection.query('ROLLBACK');
+            return interaction.reply({ content: `Você não tem equipamento no espaço **${slot}**.`, ephemeral: true });
+          }
+          const item = equipped.rows[0];
+          const missing = Number(item.max_durability) - Number(item.durability);
+          if (missing <= 0) {
+            await connection.query('ROLLBACK');
+            return interaction.reply({ content: `**${item.name}** já está em perfeito estado.`, ephemeral: true });
+          }
+          const cost = missing * Number(item.repair_cost_per_point);
+          const wallet = await connection.query('SELECT balance FROM players WHERE user_id = $1 FOR UPDATE', [interaction.user.id]);
+          if (Number(wallet.rows[0].balance) < cost) {
+            await connection.query('ROLLBACK');
+            return interaction.reply({ content: `O reparo custa **${cost} moedas**, mas você tem apenas **${wallet.rows[0].balance}**.`, ephemeral: true });
+          }
+          await connection.query('UPDATE players SET balance = balance - $1 WHERE user_id = $2', [cost, interaction.user.id]);
+          await connection.query('UPDATE inventory SET durability = $1 WHERE user_id = $2 AND item_id = $3', [item.max_durability, interaction.user.id, item.id]);
+          await connection.query('COMMIT');
+          repair = { name: item.name, cost, durability: item.max_durability };
+        } catch (error) {
+          await connection.query('ROLLBACK').catch(() => {});
+          throw error;
+        } finally {
+          connection.release();
+        }
+        return interaction.reply({ content: `🔧 **${repair.name}** foi reparado por **${repair.cost} moedas**. Durabilidade: **${repair.durability}/${repair.durability}**.`, ephemeral: true });
       }
 
       if (interaction.commandName === 'trabalhar') {
