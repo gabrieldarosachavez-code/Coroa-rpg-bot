@@ -1,5 +1,6 @@
 require('dotenv').config();
 
+const { randomUUID } = require('node:crypto');
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder,
   Events, REST, Routes
@@ -9,6 +10,7 @@ const { pool, initDatabase, getPlayer } = require('./db');
 
 const client = new Client({ intents: [] });
 const cooldownMs = 60 * 60 * 1000;
+const sessionLifetimeMinutes = 10;
 
 const jobs = {
   ferreiro: { title: 'Ferreiro', task: 'Um viajante precisa consertar uma espada. Qual ferramenta você usa?', choices: ['Martelo', 'Vara de pescar', 'Enxada'], answer: 0, reward: 35 },
@@ -39,7 +41,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if (interaction.commandName === 'ajuda') {
         return interaction.reply({
           embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle('👑 Coroa — Guia do aventureiro')
-            .setDescription('**/perfil** — veja seu personagem.\n**/saldo** — consulte suas moedas.\n**/trabalhar profissão** — participe de um minigame e receba pagamento.\n\nMais profissões, lojas e equipamentos chegarão nas próximas etapas.')],
+            .setDescription('**/perfil** — veja seu personagem.\n**/saldo** — consulte suas moedas.\n**/trabalhar profissão** — participe de um minigame e receba moedas.\n\nMais profissões, lojas e equipamentos chegarão nas próximas etapas.')],
           ephemeral: true
         });
       }
@@ -63,44 +65,90 @@ client.on(Events.InteractionCreate, async interaction => {
       if (interaction.commandName === 'trabalhar') {
         const profession = interaction.options.getString('profissao');
         const job = jobs[profession];
+        if (!job) {
+          return interaction.reply({ content: 'Essa profissão ainda não está disponível.', ephemeral: true });
+        }
+
         if (player.last_work_at && Date.now() - new Date(player.last_work_at).getTime() < cooldownMs) {
           const remaining = cooldownMs - (Date.now() - new Date(player.last_work_at).getTime());
           const minutes = Math.ceil(remaining / 60000);
           return interaction.reply({ content: `Você já trabalhou recentemente. Descanse mais **${minutes} minutos** antes do próximo serviço.`, ephemeral: true });
         }
+
+        const sessionId = randomUUID();
+        await pool.query(
+          "INSERT INTO work_sessions (session_id, user_id, profession, expires_at) VALUES ($1, $2, $3, NOW() + ($4 * INTERVAL '1 minute'))",
+          [sessionId, interaction.user.id, profession, sessionLifetimeMinutes]
+        );
+
         const row = new ActionRowBuilder().addComponents(
-          ...job.choices.map((choice, index) => new ButtonBuilder()
-            .setCustomId(`job:${interaction.user.id}:${profession}:${index}`)
+          ...job.choices.map((choice, answerIndex) => new ButtonBuilder()
+            .setCustomId(`job:${interaction.user.id}:${sessionId}:${answerIndex}`)
             .setLabel(choice).setStyle(ButtonStyle.Secondary))
         );
         return interaction.reply({
           embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle(`🛠️ Serviço de ${job.title}`)
             .setDescription(`${job.task}\n\nEscolha a resposta correta para concluir o serviço.`)
-            .setFooter({ text: 'Uma tentativa por serviço • O pagamento depende do resultado' })],
+            .setFooter({ text: 'Você tem 10 minutos • Uma tentativa por serviço' })],
           components: [row], ephemeral: true
         });
       }
     }
 
     if (interaction.isButton() && interaction.customId.startsWith('job:')) {
-      const [, ownerId, profession, answerText] = interaction.customId.split(':');
+      const [, ownerId, sessionId, answerText] = interaction.customId.split(':');
       if (interaction.user.id !== ownerId) {
         return interaction.reply({ content: 'Esse serviço pertence a outro aventureiro.', ephemeral: true });
       }
-      const job = jobs[profession];
+
       const answer = Number(answerText);
-      const won = answer === job.answer;
-      const payout = won ? job.reward : Math.floor(job.reward / 4);
-      await pool.query(
-        'UPDATE players SET balance = balance + $1, total_earned = total_earned + $1, last_work_at = NOW(), profession = $2 WHERE user_id = $3',
-        [payout, job.title, interaction.user.id]
-      );
-      const result = new EmbedBuilder().setColor(won ? 0x2E8B57 : 0xA34A3A)
-        .setTitle(won ? '✅ Serviço concluído!' : '🪙 Serviço encerrado')
-        .setDescription(won
-          ? `Bom trabalho! Você recebeu **${payout} moedas**.`
-          : `Não foi a melhor escolha, mas o esforço valeu **${payout} moedas**.`);
-      return interaction.update({ embeds: [result], components: [] });
+      if (!Number.isInteger(answer) || answer < 0 || answer > 2) {
+        return interaction.reply({ content: 'Resposta inválida. Inicie um novo serviço com /trabalhar.', ephemeral: true });
+      }
+
+      const connection = await pool.connect();
+      let result;
+      try {
+        await connection.query('BEGIN');
+        const session = await connection.query(
+          'UPDATE work_sessions SET used_at = NOW() WHERE session_id = $1 AND user_id = $2 AND used_at IS NULL AND expires_at > NOW() RETURNING profession',
+          [sessionId, interaction.user.id]
+        );
+
+        if (session.rowCount === 0) {
+          await connection.query('ROLLBACK');
+          return interaction.reply({ content: 'Esse serviço já foi usado ou expirou. Inicie outro com /trabalhar.', ephemeral: true });
+        }
+
+        const profession = session.rows[0].profession;
+        const job = jobs[profession];
+        const won = answer === job.answer;
+        const payout = won ? job.reward : Math.floor(job.reward / 4);
+        const payment = await connection.query(
+          "UPDATE players SET balance = balance + $1, total_earned = total_earned + $1, last_work_at = NOW(), profession = $2 WHERE user_id = $3 AND (last_work_at IS NULL OR last_work_at <= NOW() - INTERVAL '1 hour') RETURNING balance",
+          [payout, job.title, interaction.user.id]
+        );
+
+        if (payment.rowCount === 0) {
+          await connection.query('COMMIT');
+          return interaction.reply({ content: 'Você já concluiu outro trabalho recentemente. Aguarde o fim do intervalo de 1 hora.', ephemeral: true });
+        }
+
+        await connection.query('COMMIT');
+        result = { won, payout, balance: payment.rows[0].balance };
+      } catch (error) {
+        await connection.query('ROLLBACK').catch(() => {});
+        throw error;
+      } finally {
+        connection.release();
+      }
+
+      const embed = new EmbedBuilder().setColor(result.won ? 0x2E8B57 : 0xA34A3A)
+        .setTitle(result.won ? '✅ Serviço concluído!' : '🪙 Serviço encerrado')
+        .setDescription(result.won
+          ? `Bom trabalho! Você recebeu **${result.payout} moedas**.\nSaldo atual: **${result.balance} moedas**.`
+          : `Não foi a melhor escolha, mas o esforço valeu **${result.payout} moedas**.\nSaldo atual: **${result.balance} moedas**.`);
+      return interaction.update({ embeds: [embed], components: [] });
     }
   } catch (error) {
     console.error(error);
