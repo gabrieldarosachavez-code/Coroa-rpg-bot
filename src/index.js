@@ -2,6 +2,7 @@ require('dotenv').config();
 
 const { randomUUID } = require('node:crypto');
 const http = require('node:http');
+const { lookup } = require('node:dns/promises');
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder,
   Events, REST, Routes
@@ -13,6 +14,7 @@ const client = new Client({ intents: [] });
 
 // Diagnóstico detalhado da conexão com o Discord Gateway.
 client.on(Events.Error, error => console.error('Erro do cliente Discord:', error));
+client.on(Events.Debug, message => console.log(`[Discord debug] ${message}`));
 client.on('shardError', (error, shardId) => console.error(`Erro no Gateway (shard ${shardId}):`, error));
 client.on('shardDisconnect', (closeEvent, shardId) => console.error(`Gateway desconectado (shard ${shardId}):`, closeEvent.code, closeEvent.reason));
 client.on('shardReconnecting', shardId => console.log(`Reconectando ao Gateway (shard ${shardId})...`));
@@ -322,27 +324,42 @@ async function start() {
   console.log('Inicializando banco de dados...');
   await initDatabase();
   console.log('Banco de dados inicializado com sucesso.');
-  console.log('Conectando ao Discord Gateway...');
+  console.log('Diagnosticando acesso ao Discord...');
   try {
-    await Promise.race([
-      client.login(process.env.DISCORD_TOKEN),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`Tempo limite ao conectar ao Discord Gateway. Estado atual: ${client.ws.status}`)), 45000))
-    ]);
-    console.log('Login do Coroa enviado ao Discord Gateway.');
+    const addresses = await lookup('gateway.discord.gg', { all: true });
+    console.log('DNS do Gateway resolvido:', addresses.map(item => item.address).join(', '));
   } catch (error) {
-    console.error('Falha na conexão com o Discord Gateway:', error);
-    throw error;
+    console.error('Falha no DNS do Gateway:', error.code || error.message);
   }
 
-  console.log('Registrando comandos no Discord...');
   try {
-    await Promise.race([
-      registerCommands(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Tempo limite ao registrar comandos no Discord (20s).')), 20000))
-    ]);
+    const response = await fetch('https://discord.com/api/v10/gateway/bot', {
+      headers: { Authorization: `Bot ${process.env.DISCORD_TOKEN}` },
+      signal: AbortSignal.timeout(12000)
+    });
+    console.log(`Teste HTTPS/API Discord: HTTP ${response.status}`);
+    if (response.ok) {
+      const gatewayInfo = await response.json();
+      console.log('API do Discord autenticou o bot; endpoint Gateway:', gatewayInfo.url);
+      console.log('Sessões de identificação restantes:', gatewayInfo.session_start_limit?.remaining ?? 'não informado');
+    } else {
+      console.error('Discord recusou a autenticação/API do bot:', await response.text());
+    }
+  } catch (error) {
+    console.error('Falha no teste HTTPS/API do Discord:', error.name, error.code || error.message);
+  }
+
+  console.log('Iniciando conexão persistente com o Discord Gateway...');
+  client.login(process.env.DISCORD_TOKEN)
+    .then(() => console.log('Autenticação inicial do Gateway aceita; aguardando ClientReady.'))
+    .catch(error => console.error('Falha no login do Discord; o processo permanecerá ativo para diagnóstico:', error));
+
+  console.log('Registrando comandos no Discord independentemente do Gateway...');
+  try {
+    await registerCommands();
     console.log('Registro de comandos concluído.');
   } catch (error) {
-    console.error('Falha ao registrar comandos (o bot continuará online):', error);
+    console.error('Falha ao registrar comandos no Discord:', error);
   }
 }
 
