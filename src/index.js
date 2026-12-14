@@ -88,7 +88,7 @@ client.on(Events.InteractionCreate, async interaction => {
             const stats = item.slot === 'arma' ? `⚔️ Ataque +${item.attack_bonus} • Durabilidade ${item.max_durability}`
               : item.slot === 'armadura' ? `🛡️ Defesa +${item.defense_bonus} • Durabilidade ${item.max_durability}`
               : item.category === 'consumivel' ? '🧪 Consumível' : '🧰 Ferramenta';
-            return `**${item.name}** — ${item.price} moedas\n${item.description}\n<${stats}>`;
+            return `**${item.name}** — ${item.price} moedas\n${item.description}\n${stats}`;
           }).join('\n\n'))
           .setFooter({ text: 'Use /comprar para adquirir um item.' });
         return interaction.reply({ embeds: [embed], ephemeral: true });
