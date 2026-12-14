@@ -1,0 +1,125 @@
+require('dotenv').config();
+
+const {
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder,
+  Events, REST, Routes
+} = require('discord.js');
+const { commands } = require('./commands');
+const { pool, initDatabase, getPlayer } = require('./db');
+
+const client = new Client({ intents: [] });
+const cooldownMs = 60 * 60 * 1000;
+
+const jobs = {
+  ferreiro: { title: 'Ferreiro', task: 'Um viajante precisa consertar uma espada. Qual ferramenta você usa?', choices: ['Martelo', 'Vara de pescar', 'Enxada'], answer: 0, reward: 35 },
+  pescador: { title: 'Pescador', task: 'Os peixes estão perto da superfície. O que você prepara?', choices: ['Picareta', 'Vara de pescar', 'Martelo'], answer: 1, reward: 30 },
+  agricultor: { title: 'Agricultor', task: 'A terra está pronta para o plantio. Qual ferramenta ajuda?', choices: ['Enxada', 'Espada', 'Rede'], answer: 0, reward: 28 },
+  minerador: { title: 'Minerador', task: 'Você encontrou uma veia de minério na rocha. O que usa?', choices: ['Enxada', 'Picareta', 'Arco'], answer: 1, reward: 38 },
+  mercador: { title: 'Mercador', task: 'Um cliente quer comparar preços e qualidade. Qual é a melhor atitude?', choices: ['Esconder o preço', 'Negociar com honestidade', 'Recusar atendimento'], answer: 1, reward: 32 }
+};
+
+async function registerCommands() {
+  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+  const route = process.env.GUILD_ID
+    ? Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID)
+    : Routes.applicationCommands(process.env.CLIENT_ID);
+  await rest.put(route, { body: commands });
+  console.log('Comandos do Coroa registrados.');
+}
+
+client.once(Events.ClientReady, readyClient => {
+  console.log(`Coroa conectado como ${readyClient.user.tag}`);
+});
+
+client.on(Events.InteractionCreate, async interaction => {
+  try {
+    if (interaction.isChatInputCommand()) {
+      const player = await getPlayer(interaction.user);
+
+      if (interaction.commandName === 'ajuda') {
+        return interaction.reply({
+          embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle('👑 Coroa — Guia do aventureiro')
+            .setDescription('**/perfil** — veja seu personagem.\n**/saldo** — consulte suas moedas.\n**/trabalhar profissão** — participe de um minigame e receba pagamento.\n\nMais profissões, lojas e equipamentos chegarão nas próximas etapas.')],
+          ephemeral: true
+        });
+      }
+
+      if (interaction.commandName === 'perfil') {
+        const embed = new EmbedBuilder().setColor(0xC99A35).setTitle('📜 Ficha do aventureiro')
+          .setThumbnail(interaction.user.displayAvatarURL())
+          .addFields(
+            { name: 'Nome', value: interaction.user.username, inline: true },
+            { name: 'Reino', value: player.kingdom, inline: true },
+            { name: 'Profissão', value: player.profession, inline: true },
+            { name: 'Moedas', value: String(player.balance), inline: true }
+          );
+        return interaction.reply({ embeds: [embed], ephemeral: true });
+      }
+
+      if (interaction.commandName === 'saldo') {
+        return interaction.reply({ content: `🪙 Você possui **${player.balance} moedas**.`, ephemeral: true });
+      }
+
+      if (interaction.commandName === 'trabalhar') {
+        const profession = interaction.options.getString('profissao');
+        const job = jobs[profession];
+        if (player.last_work_at && Date.now() - new Date(player.last_work_at).getTime() < cooldownMs) {
+          const remaining = cooldownMs - (Date.now() - new Date(player.last_work_at).getTime());
+          const minutes = Math.ceil(remaining / 60000);
+          return interaction.reply({ content: `Você já trabalhou recentemente. Descanse mais **${minutes} minutos** antes do próximo serviço.`, ephemeral: true });
+        }
+        const row = new ActionRowBuilder().addComponents(
+          ...job.choices.map((choice, index) => new ButtonBuilder()
+            .setCustomId(`job:${interaction.user.id}:${profession}:${index}`)
+            .setLabel(choice).setStyle(ButtonStyle.Secondary))
+        );
+        return interaction.reply({
+          embeds: [new EmbedBuilder().setColor(0xC99A35).setTitle(`🛠️ Serviço de ${job.title}`)
+            .setDescription(`${job.task}\n\nEscolha a resposta correta para concluir o serviço.`)
+            .setFooter({ text: 'Uma tentativa por serviço • O pagamento depende do resultado' })],
+          components: [row], ephemeral: true
+        });
+      }
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('job:')) {
+      const [, ownerId, profession, answerText] = interaction.customId.split(':');
+      if (interaction.user.id !== ownerId) {
+        return interaction.reply({ content: 'Esse serviço pertence a outro aventureiro.', ephemeral: true });
+      }
+      const job = jobs[profession];
+      const answer = Number(answerText);
+      const won = answer === job.answer;
+      const payout = won ? job.reward : Math.floor(job.reward / 4);
+      await pool.query(
+        'UPDATE players SET balance = balance + $1, total_earned = total_earned + $1, last_work_at = NOW(), profession = $2 WHERE user_id = $3',
+        [payout, job.title, interaction.user.id]
+      );
+      const result = new EmbedBuilder().setColor(won ? 0x2E8B57 : 0xA34A3A)
+        .setTitle(won ? '✅ Serviço concluído!' : '🪙 Serviço encerrado')
+        .setDescription(won
+          ? `Bom trabalho! Você recebeu **${payout} moedas**.`
+          : `Não foi a melhor escolha, mas o esforço valeu **${payout} moedas**.`);
+      return interaction.update({ embeds: [result], components: [] });
+    }
+  } catch (error) {
+    console.error(error);
+    const message = 'Ocorreu um erro ao processar isso. Tente novamente em instantes.';
+    if (interaction.deferred || interaction.replied) await interaction.followUp({ content: message, ephemeral: true }).catch(() => {});
+    else await interaction.reply({ content: message, ephemeral: true }).catch(() => {});
+  }
+});
+
+async function start() {
+  for (const key of ['DISCORD_TOKEN', 'CLIENT_ID', 'DATABASE_URL']) {
+    if (!process.env[key]) throw new Error(`Variável obrigatória ausente: ${key}`);
+  }
+  await initDatabase();
+  await registerCommands();
+  await client.login(process.env.DISCORD_TOKEN);
+}
+
+start().catch(error => {
+  console.error('Falha ao iniciar o Coroa:', error);
+  process.exit(1);
+});
