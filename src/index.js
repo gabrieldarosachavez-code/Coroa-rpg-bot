@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const { randomUUID } = require('node:crypto');
+const http = require('node:http');
 const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, Client, EmbedBuilder,
   Events, REST, Routes
@@ -11,6 +12,16 @@ const { pool, initDatabase, getPlayer } = require('./db');
 const client = new Client({ intents: [] });
 const cooldownMs = 60 * 60 * 1000;
 const sessionLifetimeMinutes = 10;
+
+// Render Free exige uma porta HTTP. O endpoint também serve para diagnóstico.
+const healthServer = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ status: 'ok', bot: client.isReady() ? 'online' : 'starting' }));
+  }
+  res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+  res.end('Coroa RPG Bot está funcionando.');
+});
 
 const jobs = {
   ferreiro: { title: 'Ferreiro', task: 'Um viajante precisa consertar uma espada. Qual ferramenta você usa?', choices: ['Martelo', 'Vara de pescar', 'Enxada'], answer: 0, reward: 35 },
@@ -162,6 +173,8 @@ async function start() {
   for (const key of ['DISCORD_TOKEN', 'CLIENT_ID', 'DATABASE_URL']) {
     if (!process.env[key]) throw new Error(`Variável obrigatória ausente: ${key}`);
   }
+  const port = Number(process.env.PORT || 3000);
+  healthServer.listen(port, '0.0.0.0', () => console.log(`Health server ativo na porta ${port}.`));
   await initDatabase();
   await registerCommands();
   await client.login(process.env.DISCORD_TOKEN);
