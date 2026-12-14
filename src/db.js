@@ -2,7 +2,10 @@ const { Pool } = require('pg');
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes('render.com') ? { rejectUnauthorized: false } : undefined
+  ssl: process.env.DATABASE_URL?.includes('render.com') ? { rejectUnauthorized: false } : undefined,
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
 });
 
 async function initDatabase() {
@@ -17,6 +20,18 @@ async function initDatabase() {
       last_work_at TIMESTAMPTZ
     )
   `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS work_sessions (
+      session_id UUID PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES players(user_id) ON DELETE CASCADE,
+      profession TEXT NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ
+    )
+  `);
+
+  await pool.query('CREATE INDEX IF NOT EXISTS work_sessions_user_idx ON work_sessions(user_id)');
 }
 
 async function getPlayer(user) {
